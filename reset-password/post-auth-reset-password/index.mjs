@@ -19,6 +19,7 @@ const docClient = DynamoDBDocumentClient.from(client);
 const USER_TABLE = process.env.DYNAMO_DB_TABLE_USER || 'gachon-p-project-sca-user';
 const OTP_TABLE = process.env.DYNAMO_DB_TABLE_EMAIL_OTP || 'gachon-p-project-sca-email-otp';
 const SESSION_TABLE = process.env.DYNAMO_DB_TABLE_SESSION || 'gachon-p-project-sca-session';
+const LOGIN_ATTEMPT_TABLE = process.env.DYNAMO_DB_TABLE_LOGIN_ATTEMPT || 'gachon-p-project-sca-login-attempt';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MIN_PASSWORD_LEN = 8;
@@ -202,11 +203,15 @@ export const handler = async (event) => {
             throw updateError;
         }
 
-        // 4. 사용 완료된 OTP 레코드 즉시 삭제 (토큰 재사용 방지) 및 기존 로그인 세션 전부 무효화
+        // 4. 사용 완료된 OTP·로그인 실패 잠금 레코드 즉시 삭제 및 기존 로그인 세션 전부 무효화
         await Promise.allSettled([
             docClient.send(new DeleteCommand({
                 TableName: OTP_TABLE,
                 Key: { email: otpKey }
+            })),
+            docClient.send(new DeleteCommand({
+                TableName: LOGIN_ATTEMPT_TABLE,
+                Key: { email }
             })),
             invalidateUserSessions(email, updatedUser?.user_uuid ? String(updatedUser.user_uuid).trim() : '')
         ]);

@@ -19,6 +19,7 @@ const s3Client = new S3Client({ region });
 const USER_TABLE = process.env.DYNAMO_DB_TABLE_USER || 'gachon-p-project-sca-user';
 const SESSION_TABLE = process.env.DYNAMO_DB_TABLE_SESSION || 'gachon-p-project-sca-session';
 const OTP_TABLE = process.env.DYNAMO_DB_TABLE_EMAIL_OTP || 'gachon-p-project-sca-email-otp';
+const LOGIN_ATTEMPT_TABLE = process.env.DYNAMO_DB_TABLE_LOGIN_ATTEMPT || 'gachon-p-project-sca-login-attempt';
 const SANDBOX_TABLE = process.env.DYNAMO_DB_TABLE_SANDBOX || 'gachon-p-project-sca-sandbox';
 const REPORT_TABLE = process.env.DYNAMO_DB_TABLE_REPORT || 'gachon-p-project-sca-report';
 const SCHEDULER_TABLE = process.env.DYNAMO_DB_TABLE_SCHEDULER || 'gachon-p-project-sca-scheduler';
@@ -414,9 +415,13 @@ export const handler = async (event) => {
             throw deleteError;
         }
 
-        // 7. 모든 로그인 세션 및 잔여 OTP 레코드 정리 후 세션 쿠키 만료
+        // 7. 모든 로그인 세션, 로그인 실패 잠금 및 잔여 OTP 레코드 정리 후 세션 쿠키 만료
         await Promise.allSettled([
             invalidateAllUserSessions(sessionEmail, sessionUserUuid),
+            docClient.send(new DeleteCommand({
+                TableName: LOGIN_ATTEMPT_TABLE,
+                Key: { email: sessionEmail }
+            })),
             docClient.send(new DeleteCommand({
                 TableName: OTP_TABLE,
                 Key: { email: sessionEmail }
