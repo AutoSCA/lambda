@@ -1,0 +1,42 @@
+{
+  "tables": {
+    "scanner": "autosca-scanner",
+    "scanner_report": "autosca-scanner-report",
+    "agent": "autosca-agent",
+    "agent_report": "autosca-agent-report",
+    "agent_config": "autosca-agent-config",
+    "scheduler": "autosca-scheduler",
+    "auth_user": "autosca-auth-user",
+    "auth_session": "autosca-auth-session",
+    "auth_email_otp": "autosca-auth-email-otp",
+    "auth_login_attempt": "autosca-auth-login-attempt"
+  },
+  "s3": {
+    "bucket": "autosca"
+  },
+  "cors": {
+    "allowed_origins": [
+      "https://autosca.cloud",
+      "https://www.autosca.cloud",
+      "http://localhost:5173",
+      "http://127.0.0.1:5173"
+    ],
+    "default_origin": "https://autosca.cloud"
+  },
+  "auth": {
+    "session_cookie_name": "autosca_session",
+    "cookie_domain": ".autosca.cloud",
+    "cookie_same_site": "Lax",
+    "session_ttl_sec": 604800,
+    "login_max_attempts": 5,
+    "login_lock_sec": 300,
+    "login_window_sec": 900,
+    "otp_ttl_sec": 180,
+    "max_verify_attempts": 5,
+    "verification_token_ttl_sec": 600,
+    "mail_from": "AutoSCA <no-reply@autosca.cloud>"
+  },
+  "scanner": {
+    "guest_ttl_sec": 86400
+  }
+}

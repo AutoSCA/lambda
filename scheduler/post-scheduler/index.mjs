@@ -1,32 +1,48 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import crypto from 'crypto';
 
-const client = new DynamoDBClient({
-    region: process.env.AWS_REGION || 'ap-northeast-2'
-});
-const docClient = DynamoDBDocumentClient.from(client);
-
-const TABLE_NAME = process.env.DYNAMO_DB_TABLE_SCHEDULER || 'gachon-p-project-sca-scheduler';
-const SESSION_TABLE = process.env.DYNAMO_DB_TABLE_SESSION || 'gachon-p-project-sca-session';
-const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'autosca_session';
+const REGION = process.env.AWS_REGION || 'ap-northeast-2';
+const SSM_CONFIG_PARAM = process.env.SSM_CONFIG_PARAM || '/autosca/config';
+const CONFIG_CACHE_TTL_MS = 60_000;
 const SESSION_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
-const ALLOWED_ORIGINS = new Set(
-    (process.env.ALLOWED_ORIGINS || 'https://autosca.cloud,https://www.autosca.cloud,http://localhost:5173,http://127.0.0.1:5173')
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
-);
+const dynamoClient = new DynamoDBClient({ region: REGION });
+const docClient = DynamoDBDocumentClient.from(dynamoClient);
+const ssmClient = new SSMClient({ region: REGION });
 
-function buildHeaders(event) {
+let cachedConfig = null;
+let cachedConfigAt = 0;
+
+async function getConfig() {
+    const now = Date.now();
+    if (cachedConfig && now - cachedConfigAt < CONFIG_CACHE_TTL_MS) {
+        return cachedConfig;
+    }
+    const res = await ssmClient.send(new GetParameterCommand({
+        Name: SSM_CONFIG_PARAM,
+        WithDecryption: true
+    }));
+    const raw = res?.Parameter?.Value;
+    if (!raw) {
+        throw new Error(`SSM 파라미터(${SSM_CONFIG_PARAM})를 찾을 수 없습니다.`);
+    }
+    cachedConfig = JSON.parse(raw);
+    cachedConfigAt = now;
+    return cachedConfig;
+}
+
+function buildHeaders(event, config) {
+    const allowed = Array.isArray(config?.cors?.allowed_origins) ? config.cors.allowed_origins : [];
+    const defaultOrigin = String(config?.cors?.default_origin || allowed[0] || '');
     const reqOrigin = event?.headers?.origin || event?.headers?.Origin || '';
-    const allowOrigin = ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : 'https://autosca.cloud';
+    const allowOrigin = allowed.includes(reqOrigin) ? reqOrigin : defaultOrigin;
 
     return {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': allowOrigin,
+        ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
         'Access-Control-Allow-Credentials': 'true',
         'Access-Control-Allow-Methods': 'POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
@@ -34,10 +50,10 @@ function buildHeaders(event) {
     };
 }
 
-function respond(event, statusCode, payload) {
+function respond(event, config, statusCode, payload) {
     return {
         statusCode,
-        headers: buildHeaders(event),
+        headers: buildHeaders(event, config),
         body: JSON.stringify(payload)
     };
 }
@@ -66,15 +82,15 @@ function extractCookie(event, name) {
     return '';
 }
 
-async function resolveSession(event) {
-    const rawToken = extractCookie(event, SESSION_COOKIE_NAME);
+async function resolveSession(event, config) {
+    const rawToken = extractCookie(event, config.auth.session_cookie_name);
     if (!SESSION_TOKEN_PATTERN.test(rawToken)) {
         return null;
     }
 
     const sessionId = sha256Hex(rawToken);
     const res = await docClient.send(new GetCommand({
-        TableName: SESSION_TABLE,
+        TableName: config.tables.auth_session,
         Key: { session_id: sessionId }
     }));
 
@@ -87,16 +103,19 @@ async function resolveSession(event) {
 }
 
 export const handler = async (event) => {
-    // CORS Preflight(OPTIONS) 요청 처리
-    if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
-        return { statusCode: 200, headers: buildHeaders(event), body: '' };
-    }
-
+    let config = cachedConfig;
     try {
+        config = await getConfig();
+
+        // CORS Preflight(OPTIONS) 요청 처리
+        if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
+            return { statusCode: 200, headers: buildHeaders(event, config), body: '' };
+        }
+
         // 1. Cookie 헤더의 세션 토큰 검증 후 서버에서 user_uuid 조회
-        const session = await resolveSession(event);
+        const session = await resolveSession(event, config);
         if (!session) {
-            return respond(event, 401, {
+            return respond(event, config, 401, {
                 result: false,
                 data: '로그인이 필요합니다.'
             });
@@ -110,7 +129,7 @@ export const handler = async (event) => {
                 : (event.body ?? event ?? {});
         }
         catch {
-            return respond(event, 400, {
+            return respond(event, config, 400, {
                 result: false,
                 data: '요청 JSON 형식이 올바르지 않습니다.'
             });
@@ -125,7 +144,7 @@ export const handler = async (event) => {
             rawDay === undefined || rawDay === null || String(rawDay).trim() === '' ||
             rawTime === undefined || rawTime === null || String(rawTime).trim() === ''
         ) {
-            return respond(event, 400, {
+            return respond(event, config, 400, {
                 result: false,
                 data: 'github_url, scheduler_day, scheduler_time 은 필수 값입니다.'
             });
@@ -136,7 +155,7 @@ export const handler = async (event) => {
 
         // 요일 검증: 월요일(0) ~ 일요일(6)
         if (!Number.isInteger(schedulerDay) || schedulerDay < 0 || schedulerDay > 6) {
-            return respond(event, 400, {
+            return respond(event, config, 400, {
                 result: false,
                 data: 'scheduler_day 는 0(월요일)부터 6(일요일) 사이의 정수만 설정할 수 있습니다.'
             });
@@ -144,7 +163,7 @@ export const handler = async (event) => {
 
         // 시간 검증: 1시(1) ~ 24시(24)
         if (!Number.isInteger(schedulerTime) || schedulerTime < 1 || schedulerTime > 24) {
-            return respond(event, 400, {
+            return respond(event, config, 400, {
                 result: false,
                 data: 'scheduler_time 은 1(1시)부터 24(24시) 사이의 정수만 설정할 수 있습니다.'
             });
@@ -161,18 +180,18 @@ export const handler = async (event) => {
         };
 
         await docClient.send(new PutCommand({
-            TableName: TABLE_NAME,
+            TableName: config.tables.scheduler,
             Item: newItem,
             ConditionExpression: 'attribute_not_exists(scheduler_uuid)'
         }));
 
-        return respond(event, 201, {
+        return respond(event, config, 201, {
             result: true,
             scheduler_uuid: newItem.scheduler_uuid
         });
     }
     catch (error) {
-        return respond(event, 500, {
+        return respond(event, config, 500, {
             result: false,
             data: error.message
         });

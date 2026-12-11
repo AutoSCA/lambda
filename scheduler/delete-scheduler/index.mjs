@@ -1,31 +1,48 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import crypto from 'crypto';
 
-const region = process.env.AWS_REGION || 'ap-northeast-2';
-const dynamoClient = new DynamoDBClient({ region });
-const docClient = DynamoDBDocumentClient.from(dynamoClient);
-
-const TABLE_NAME = process.env.DYNAMO_DB_TABLE_SCHEDULER || 'gachon-p-project-sca-scheduler';
-const SESSION_TABLE = process.env.DYNAMO_DB_TABLE_SESSION || 'gachon-p-project-sca-session';
-const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'autosca_session';
+const REGION = process.env.AWS_REGION || 'ap-northeast-2';
+const SSM_CONFIG_PARAM = process.env.SSM_CONFIG_PARAM || '/autosca/config';
+const CONFIG_CACHE_TTL_MS = 60_000;
 const SESSION_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
-const ALLOWED_ORIGINS = new Set(
-    (process.env.ALLOWED_ORIGINS || 'https://autosca.cloud,https://www.autosca.cloud,http://localhost:5173,http://127.0.0.1:5173')
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
-);
+const dynamoClient = new DynamoDBClient({ region: REGION });
+const docClient = DynamoDBDocumentClient.from(dynamoClient);
+const ssmClient = new SSMClient({ region: REGION });
 
-function buildHeaders(event) {
+let cachedConfig = null;
+let cachedConfigAt = 0;
+
+async function getConfig() {
+    const now = Date.now();
+    if (cachedConfig && now - cachedConfigAt < CONFIG_CACHE_TTL_MS) {
+        return cachedConfig;
+    }
+    const res = await ssmClient.send(new GetParameterCommand({
+        Name: SSM_CONFIG_PARAM,
+        WithDecryption: true
+    }));
+    const raw = res?.Parameter?.Value;
+    if (!raw) {
+        throw new Error(`SSM 파라미터(${SSM_CONFIG_PARAM})를 찾을 수 없습니다.`);
+    }
+    cachedConfig = JSON.parse(raw);
+    cachedConfigAt = now;
+    return cachedConfig;
+}
+
+function buildHeaders(event, config) {
+    const allowed = Array.isArray(config?.cors?.allowed_origins) ? config.cors.allowed_origins : [];
+    const defaultOrigin = String(config?.cors?.default_origin || allowed[0] || '');
     const reqOrigin = event?.headers?.origin || event?.headers?.Origin || '';
-    const allowOrigin = ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : 'https://autosca.cloud';
+    const allowOrigin = allowed.includes(reqOrigin) ? reqOrigin : defaultOrigin;
 
     return {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': allowOrigin,
+        ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
         'Access-Control-Allow-Credentials': 'true',
         'Access-Control-Allow-Methods': 'DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
@@ -33,10 +50,10 @@ function buildHeaders(event) {
     };
 }
 
-function respond(event, statusCode, payload) {
+function respond(event, config, statusCode, payload) {
     return {
         statusCode,
-        headers: buildHeaders(event),
+        headers: buildHeaders(event, config),
         body: JSON.stringify(payload)
     };
 }
@@ -65,15 +82,15 @@ function extractCookie(event, name) {
     return '';
 }
 
-async function resolveSession(event) {
-    const rawToken = extractCookie(event, SESSION_COOKIE_NAME);
+async function resolveSession(event, config) {
+    const rawToken = extractCookie(event, config.auth.session_cookie_name);
     if (!SESSION_TOKEN_PATTERN.test(rawToken)) {
         return null;
     }
 
     const sessionId = sha256Hex(rawToken);
     const res = await docClient.send(new GetCommand({
-        TableName: SESSION_TABLE,
+        TableName: config.tables.auth_session,
         Key: { session_id: sessionId }
     }));
 
@@ -86,16 +103,19 @@ async function resolveSession(event) {
 }
 
 export const handler = async (event) => {
-    // CORS Preflight(OPTIONS) 요청 처리
-    if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
-        return { statusCode: 200, headers: buildHeaders(event), body: '' };
-    }
-
+    let config = cachedConfig;
     try {
+        config = await getConfig();
+
+        // CORS Preflight(OPTIONS) 요청 처리
+        if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
+            return { statusCode: 200, headers: buildHeaders(event, config), body: '' };
+        }
+
         // 1. Cookie 헤더의 세션 토큰 검증
-        const session = await resolveSession(event);
+        const session = await resolveSession(event, config);
         if (!session) {
-            return respond(event, 401, {
+            return respond(event, config, 401, {
                 result: false,
                 data: '로그인이 필요합니다.'
             });
@@ -113,7 +133,7 @@ export const handler = async (event) => {
         ).trim();
 
         if (!schedulerUuid) {
-            return respond(event, 400, {
+            return respond(event, config, 400, {
                 result: false,
                 data: 'scheduler_uuid 쿼리 스트링은 필수 값입니다.'
             });
@@ -121,21 +141,21 @@ export const handler = async (event) => {
 
         // 3. DynamoDB 에서 해당 scheduler_uuid 존재 및 소유권 조회
         const dynamoResponse = await docClient.send(new GetCommand({
-            TableName: TABLE_NAME,
+            TableName: config.tables.scheduler,
             Key: {
                 scheduler_uuid: schedulerUuid
             }
         }));
 
         if (!dynamoResponse.Item) {
-            return respond(event, 404, {
+            return respond(event, config, 404, {
                 result: false,
                 data: `해당 scheduler_uuid(${schedulerUuid}) 정보를 찾을 수 없습니다.`
             });
         }
 
         if (String(dynamoResponse.Item.user_uuid || '').trim() !== ownerUuid) {
-            return respond(event, 403, {
+            return respond(event, config, 403, {
                 result: false,
                 data: '해당 예약 항목을 삭제할 권한이 없습니다.'
             });
@@ -143,7 +163,7 @@ export const handler = async (event) => {
 
         // 4. 소유자 조건을 걸고 삭제
         await docClient.send(new DeleteCommand({
-            TableName: TABLE_NAME,
+            TableName: config.tables.scheduler,
             Key: {
                 scheduler_uuid: schedulerUuid
             },
@@ -153,19 +173,19 @@ export const handler = async (event) => {
             }
         }));
 
-        return respond(event, 200, {
+        return respond(event, config, 200, {
             result: true,
             scheduler_uuid: schedulerUuid
         });
     }
     catch (error) {
         if (error?.name === 'ConditionalCheckFailedException') {
-            return respond(event, 403, {
+            return respond(event, config, 403, {
                 result: false,
                 data: '해당 예약 항목을 삭제할 권한이 없습니다.'
             });
         }
-        return respond(event, 500, {
+        return respond(event, config, 500, {
             result: false,
             data: error.message
         });

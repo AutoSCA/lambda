@@ -1,14 +1,36 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, ScanCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import crypto from 'crypto';
 
-const client = new DynamoDBClient({
-    region: process.env.AWS_REGION || 'ap-northeast-2'
-});
-const docClient = DynamoDBDocumentClient.from(client);
+const REGION = process.env.AWS_REGION || 'ap-northeast-2';
+const SSM_CONFIG_PARAM = process.env.SSM_CONFIG_PARAM || '/autosca/config';
+const CONFIG_CACHE_TTL_MS = 60_000;
 
-const SCHEDULER_TABLE = process.env.DYNAMO_DB_TABLE_SCHEDULER || 'gachon-p-project-sca-scheduler';
-const SANDBOX_TABLE = process.env.DYNAMO_DB_TABLE_SANDBOX || 'gachon-p-project-sca-sandbox';
+const dynamoClient = new DynamoDBClient({ region: REGION });
+const docClient = DynamoDBDocumentClient.from(dynamoClient);
+const ssmClient = new SSMClient({ region: REGION });
+
+let cachedConfig = null;
+let cachedConfigAt = 0;
+
+async function getConfig() {
+    const now = Date.now();
+    if (cachedConfig && now - cachedConfigAt < CONFIG_CACHE_TTL_MS) {
+        return cachedConfig;
+    }
+    const res = await ssmClient.send(new GetParameterCommand({
+        Name: SSM_CONFIG_PARAM,
+        WithDecryption: true
+    }));
+    const raw = res?.Parameter?.Value;
+    if (!raw) {
+        throw new Error(`SSM 파라미터(${SSM_CONFIG_PARAM})를 찾을 수 없습니다.`);
+    }
+    cachedConfig = JSON.parse(raw);
+    cachedConfigAt = now;
+    return cachedConfig;
+}
 
 // 현재 한국 시간(KST, UTC+9) 기준 scheduler_day(월 0 ~ 일 6) 및 scheduler_time(1 ~ 24) 계산
 // 자정(00시)은 전날의 24시로 매핑 (예: 월요일 24시 = 화요일 00시)
@@ -35,13 +57,13 @@ function getCurrentKstSchedule(now = new Date()) {
 }
 
 // 스케줄러 테이블에서 조건에 맞는 항목 전체 조회 (페이지네이션 대응)
-async function findTargetSchedulers(schedulerDay, schedulerTime) {
+async function findTargetSchedulers(schedulerTable, schedulerDay, schedulerTime) {
     const matchedItems = [];
     let lastEvaluatedKey;
 
     do {
         const response = await docClient.send(new ScanCommand({
-            TableName: SCHEDULER_TABLE,
+            TableName: schedulerTable,
             FilterExpression:
                 '(scheduler_status = :statusNum OR scheduler_status = :statusStr) ' +
                 'AND (scheduler_day = :dayNum OR scheduler_day = :dayStr) ' +
@@ -68,6 +90,8 @@ async function findTargetSchedulers(schedulerDay, schedulerTime) {
 
 export const handler = async (event = {}) => {
     try {
+        const config = await getConfig();
+
         // 1. 실행 대상 요일/시간 결정 (콘솔 테스트 시 event.scheduler_day / event.scheduler_time 지정 가능)
         const current = getCurrentKstSchedule();
         const schedulerDay = event.scheduler_day !== undefined ? Number(event.scheduler_day) : current.schedulerDay;
@@ -81,9 +105,9 @@ export const handler = async (event = {}) => {
         }
 
         // 2. 스케줄러 테이블에서 활성(1) + 현재 요일 + 현재 시간에 해당하는 항목 조회
-        const targets = await findTargetSchedulers(schedulerDay, schedulerTime);
+        const targets = await findTargetSchedulers(config.tables.scheduler, schedulerDay, schedulerTime);
 
-        // 3. 조건에 맞는 각 항목을 샌드박스 테이블에 상태 '0' 으로 등록
+        // 3. 조건에 맞는 각 항목을 스캐너 테이블에 상태 '0' 으로 등록
         const results = await Promise.allSettled(
             targets.map(async (item) => {
                 const userUuid = item.user_uuid !== undefined ? String(item.user_uuid).trim() : '';
@@ -93,26 +117,26 @@ export const handler = async (event = {}) => {
                     throw new Error(`필수 필드 누락 (scheduler_uuid: ${item.scheduler_uuid})`);
                 }
 
-                const newSandboxItem = {
-                    sandbox_uuid: crypto.randomUUID(),
+                const newScannerItem = {
+                    scanner_uuid: crypto.randomUUID(),
                     user_uuid: userUuid,
                     github_url: githubUrl,
-                    sandbox_status: '0',
+                    scanner_status: '0',
                     created_at: Math.floor(Date.now() / 1000)
                 };
 
                 await docClient.send(new PutCommand({
-                    TableName: SANDBOX_TABLE,
-                    Item: newSandboxItem,
-                    ConditionExpression: 'attribute_not_exists(sandbox_uuid)'
+                    TableName: config.tables.scanner,
+                    Item: newScannerItem,
+                    ConditionExpression: 'attribute_not_exists(scanner_uuid)'
                 }));
 
                 return {
                     scheduler_uuid: item.scheduler_uuid,
-                    sandbox_uuid: newSandboxItem.sandbox_uuid,
+                    scanner_uuid: newScannerItem.scanner_uuid,
                     user_uuid: userUuid,
                     github_url: githubUrl,
-                    created_at: newSandboxItem.created_at
+                    created_at: newScannerItem.created_at
                 };
             })
         );

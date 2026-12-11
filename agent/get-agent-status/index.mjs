@@ -1,34 +1,49 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import crypto from 'crypto';
 
-const client = new DynamoDBClient({
-    region: process.env.AWS_REGION || 'ap-northeast-2'
-});
-const docClient = DynamoDBDocumentClient.from(client);
-
-const AGENT_TABLE = process.env.DYNAMO_DB_TABLE_AGENT || 'gachon-p-project-sca-agent';
-const SESSION_TABLE = process.env.DYNAMO_DB_TABLE_SESSION || 'gachon-p-project-sca-session';
-const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'autosca_session';
+const REGION = process.env.AWS_REGION || 'ap-northeast-2';
+const SSM_CONFIG_PARAM = process.env.SSM_CONFIG_PARAM || '/autosca/config';
+const CONFIG_CACHE_TTL_MS = 60_000;
 const SESSION_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
-
 const ACTIVE_PHASES = new Set(['queued', 'report', 'source', 'indexing', 'verifying', 'saving']);
 
-const ALLOWED_ORIGINS = new Set(
-    (process.env.ALLOWED_ORIGINS || 'https://autosca.cloud,https://www.autosca.cloud,http://localhost:5173,http://127.0.0.1:5173')
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
-);
+const dynamoClient = new DynamoDBClient({ region: REGION });
+const docClient = DynamoDBDocumentClient.from(dynamoClient);
+const ssmClient = new SSMClient({ region: REGION });
 
-function buildHeaders(event) {
+let cachedConfig = null;
+let cachedConfigAt = 0;
+
+async function getConfig() {
+    const now = Date.now();
+    if (cachedConfig && now - cachedConfigAt < CONFIG_CACHE_TTL_MS) {
+        return cachedConfig;
+    }
+    const res = await ssmClient.send(new GetParameterCommand({
+        Name: SSM_CONFIG_PARAM,
+        WithDecryption: true
+    }));
+    const raw = res?.Parameter?.Value;
+    if (!raw) {
+        throw new Error(`SSM 파라미터(${SSM_CONFIG_PARAM})를 찾을 수 없습니다.`);
+    }
+    cachedConfig = JSON.parse(raw);
+    cachedConfigAt = now;
+    return cachedConfig;
+}
+
+function buildHeaders(event, config) {
+    const allowed = Array.isArray(config?.cors?.allowed_origins) ? config.cors.allowed_origins : [];
+    const defaultOrigin = String(config?.cors?.default_origin || allowed[0] || '');
     const reqOrigin = event?.headers?.origin || event?.headers?.Origin || '';
-    const allowOrigin = ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : 'https://autosca.cloud';
+    const allowOrigin = allowed.includes(reqOrigin) ? reqOrigin : defaultOrigin;
 
     return {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': allowOrigin,
+        ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
         'Access-Control-Allow-Credentials': 'true',
         'Access-Control-Allow-Methods': 'GET, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
@@ -36,10 +51,10 @@ function buildHeaders(event) {
     };
 }
 
-function respond(event, statusCode, payload) {
+function respond(event, config, statusCode, payload) {
     return {
         statusCode,
-        headers: buildHeaders(event),
+        headers: buildHeaders(event, config),
         body: JSON.stringify(payload)
     };
 }
@@ -68,15 +83,15 @@ function extractCookie(event, name) {
     return '';
 }
 
-async function requireSession(event) {
-    const rawToken = extractCookie(event, SESSION_COOKIE_NAME);
+async function requireSession(event, config) {
+    const rawToken = extractCookie(event, config.auth.session_cookie_name);
     if (!rawToken || !SESSION_TOKEN_PATTERN.test(rawToken)) {
         return null;
     }
 
     const sessionId = sha256Hex(rawToken);
     const res = await docClient.send(new GetCommand({
-        TableName: SESSION_TABLE,
+        TableName: config.tables.auth_session,
         Key: { session_id: sessionId }
     }));
 
@@ -89,14 +104,17 @@ async function requireSession(event) {
 }
 
 export const handler = async (event) => {
-    if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
-        return { statusCode: 200, headers: buildHeaders(event), body: '' };
-    }
-
+    let config = cachedConfig;
     try {
-        const session = await requireSession(event);
+        config = await getConfig();
+
+        if (event.requestContext?.http?.method === 'OPTIONS' || event.httpMethod === 'OPTIONS') {
+            return { statusCode: 200, headers: buildHeaders(event, config), body: '' };
+        }
+
+        const session = await requireSession(event, config);
         if (!session) {
-            return respond(event, 401, {
+            return respond(event, config, 401, {
                 result: false,
                 data: '로그인이 필요합니다.'
             });
@@ -108,10 +126,10 @@ export const handler = async (event) => {
 
         do {
             const response = await docClient.send(new ScanCommand({
-                TableName: AGENT_TABLE,
+                TableName: config.tables.agent,
                 FilterExpression: 'user_uuid = :userUuid',
                 ProjectionExpression:
-                    'sandbox_uuid, github_url, agent_phase, processed_vulns, total_vulns, current_vuln_id, #pct, created_at',
+                    'scanner_uuid, github_url, agent_phase, processed_vulns, total_vulns, current_vuln_id, #pct, created_at',
                 ExpressionAttributeNames: {
                     '#pct': 'percent'
                 },
@@ -123,9 +141,9 @@ export const handler = async (event) => {
 
             if (Array.isArray(response.Items)) {
                 for (const item of response.Items) {
-                    if (item.sandbox_uuid && ACTIVE_PHASES.has(String(item.agent_phase || ''))) {
+                    if (item.scanner_uuid && ACTIVE_PHASES.has(String(item.agent_phase || ''))) {
                         activeItems.push({
-                            sandbox_uuid: item.sandbox_uuid,
+                            scanner_uuid: item.scanner_uuid,
                             github_url: item.github_url ?? '',
                             agent_phase: item.agent_phase,
                             processed_vulns: Number(item.processed_vulns ?? 0),
@@ -142,13 +160,13 @@ export const handler = async (event) => {
 
         activeItems.sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
 
-        return respond(event, 200, {
+        return respond(event, config, 200, {
             result: true,
             data: activeItems
         });
     }
     catch (error) {
-        return respond(event, 500, {
+        return respond(event, config, 500, {
             result: false,
             data: error.message
         });
